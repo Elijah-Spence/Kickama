@@ -111,6 +111,38 @@ ENVIRONMENTS = {
 
 ROLLBACK_VERSIONS: Dict[str, List[str]] = {}
 
+IS_DRY_RUN = False
+DRY_RUN_ACTIONS = 0
+
+
+def redact_env(env_dict: Dict[str, str]) -> Dict[str, str]:
+    redacted = {}
+    for k, v in env_dict.items():
+        k_upper = k.upper()
+        if any(secret in k_upper for secret in ["TOKEN", "SECRET", "KEY", "PASSWORD"]):
+            redacted[k] = "[REDACTED]"
+        else:
+            redacted[k] = v
+    return redacted
+
+
+def print_dry_run_action(action_type: str, details: Dict[str, str]):
+    global DRY_RUN_ACTIONS
+    DRY_RUN_ACTIONS += 1
+    print(f"\n[DRY-RUN] Action: {action_type}")
+    for key, value in details.items():
+        if key == "Environment Variables":
+            print(f"  {key}:")
+            for env_k in sorted(value.keys()):
+                print(f"    {env_k}={value[env_k]}")
+        else:
+            if "\n" in str(value):
+                print(f"  {key}:")
+                for line in str(value).splitlines():
+                    print(f"    {line}")
+            else:
+                print(f"  {key}: {value}")
+
 
 def load_deployment_history(env: str) -> List[Dict]:
     history_file = f".deploy_history_{env}.json"
@@ -121,6 +153,14 @@ def load_deployment_history(env: str) -> List[Dict]:
 
 
 def save_deployment_history(env: str, history: List[Dict]):
+    if IS_DRY_RUN:
+        print_dry_run_action("File Write", {
+            "File Path": f".deploy_history_{env}.json",
+            "File Action": "Save deployment history",
+            "Content": json.dumps(history, indent=2),
+            "Environment Variables": redact_env(os.environ)
+        })
+        return
     with open(f".deploy_history_{env}.json", "w") as f:
         json.dump(history, f, indent=2)
 
@@ -130,7 +170,18 @@ def save_deployment_history(env: str, history: List[Dict]):
 # ---------------------------------------------------------------------------
 
 def run_command(cmd: List[str], cwd: Optional[str] = None,
-                capture: bool = False) -> Tuple[int, str]:
+                capture: bool = False, target: Optional[str] = None) -> Tuple[int, str]:
+    if IS_DRY_RUN:
+        cmd_str = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd)
+        print_dry_run_action("Command Execution", {
+            "Command": cmd_str,
+            "Target": target or (cwd or os.getcwd()),
+            "Environment Variables": redact_env(os.environ)
+        })
+        if capture and "curl" in cmd_str:
+            return 0, "200"
+        return 0, ""
+
     try:
         if capture:
             result = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=300)
@@ -151,7 +202,10 @@ def build_service(service: str, env: str, tag: str) -> bool:
         return False
 
     print(f"Building {service} ({config['language']})...")
-    returncode, output = run_command(["sh", "-c", config["build_command"]])
+    returncode, output = run_command(
+        ["sh", "-c", config["build_command"]],
+        target=f"Service build: {service} (env={env})"
+    )
 
     if returncode != 0:
         print(f"Build failed:\n{output}")
@@ -167,7 +221,11 @@ def test_service(service: str) -> bool:
         return False
 
     print(f"Testing {service}...")
-    returncode, output = run_command(["sh", "-c", config["test_command"]], capture=True)
+    returncode, output = run_command(
+        ["sh", "-c", config["test_command"]],
+        capture=True,
+        target=f"Service test: {service}"
+    )
 
     if returncode != 0:
         print(f"Tests failed:\n{output[:500]}")
@@ -190,7 +248,7 @@ def build_docker_image(service: str, tag: str) -> bool:
         "-t", image_name,
         "-f", config["dockerfile"],
         ".",
-    ])
+    ], target=f"Docker image build: {image_name}")
 
     if returncode != 0:
         print(f"Docker build failed:\n{output[:500]}")
@@ -206,12 +264,14 @@ def push_docker_image(service: str, tag: str, registry: str = "registry.example.
 
     returncode, output = run_command([
         "docker", "tag", f"tent/{service}:{tag}", image_name
-    ])
+    ], target=f"Docker tag: tent/{service}:{tag} -> {image_name}")
     if returncode != 0:
         print(f"Tagging failed: {output[:500]}")
         return False
 
-    returncode, output = run_command(["docker", "push", image_name])
+    returncode, output = run_command([
+        "docker", "push", image_name
+    ], target=f"Docker image push: {image_name}")
     if returncode != 0:
         print(f"Push failed: {output[:500]}")
         return False
@@ -234,15 +294,18 @@ def deploy_to_kubernetes(service: str, env: str, tag: str) -> bool:
     # Apply Kubernetes manifest
     manifest_file = f"deploy/k8s/{service}.yaml"
     if not os.path.exists(manifest_file):
-        print(f"Manifest not found: {manifest_file}")
-        return False
+        if IS_DRY_RUN:
+            print(f"[DRY-RUN] Warning: Manifest file not found: {manifest_file} (proceeding under dry-run)")
+        else:
+            print(f"Manifest not found: {manifest_file}")
+            return False
 
     returncode, output = run_command([
         "kubectl", "apply",
         "-f", manifest_file,
         "-n", namespace,
         "--context", env_config["kube_context"],
-    ])
+    ], target=f"Kubernetes manifest apply: {manifest_file} in namespace {namespace} ({env_config['kube_context']})")
 
     if returncode != 0:
         print(f"Kubectl apply failed:\n{output[:500]}")
@@ -255,7 +318,7 @@ def deploy_to_kubernetes(service: str, env: str, tag: str) -> bool:
         f"{service}={image}",
         "-n", namespace,
         "--context", env_config["kube_context"],
-    ])
+    ], target=f"Kubernetes set image: deployment/{service_config['name']} in namespace {namespace} ({env_config['kube_context']})")
 
     if returncode != 0:
         print(f"Image update failed:\n{output[:500]}")
@@ -268,7 +331,7 @@ def deploy_to_kubernetes(service: str, env: str, tag: str) -> bool:
         f"--replicas={replicas}",
         "-n", namespace,
         "--context", env_config["kube_context"],
-    ])
+    ], target=f"Kubernetes scale deployment: deployment/{service_config['name']} to {replicas} replicas in namespace {namespace} ({env_config['kube_context']})")
 
     if returncode != 0:
         print(f"Scale failed:\n{output[:500]}")
@@ -282,7 +345,7 @@ def deploy_to_kubernetes(service: str, env: str, tag: str) -> bool:
         "-n", namespace,
         "--context", env_config["kube_context"],
         "--timeout=300s",
-    ])
+    ], target=f"Kubernetes rollout status: deployment/{service_config['name']} in namespace {namespace} ({env_config['kube_context']})")
 
     if returncode != 0:
         print(f"Rollout failed:\n{output[:500]}")
@@ -305,7 +368,11 @@ def health_check(service: str, env: str) -> bool:
 
     print(f"Health check: {url}")
     for i in range(30):
-        returncode, output = run_command(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", url], capture=True)
+        returncode, output = run_command(
+            ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", url],
+            capture=True,
+            target=f"Health check curl: {url}"
+        )
         if returncode == 0 and output.strip() == "200":
             print(f"Health check passed")
             return True
@@ -388,7 +455,11 @@ def parse_args():
 
 
 def main():
+    global IS_DRY_RUN
     args = parse_args()
+
+    if args.dry_run:
+        IS_DRY_RUN = True
 
     if args.list:
         list_deployments(args.env, args.service if args.service != "all" else None)
@@ -403,21 +474,18 @@ def main():
             print("ERROR: Cannot rollback all services simultaneously")
             return 1
 
-        if args.dry_run:
-            print(f"Would rollback {args.service} in {args.env} to {args.version}")
-            return 0
+        if IS_DRY_RUN:
+            print(f"[DRY-RUN] Starting rollback dry-run for {args.service} in {args.env} to {args.version}")
 
         success = rollback_service(args.service, args.env, args.version)
+        if IS_DRY_RUN:
+            print(f"\n[DRY-RUN SUMMARY] Would have executed {DRY_RUN_ACTIONS} actions in total.")
         return 0 if success else 1
 
     services = list(SERVICES.keys()) if args.service == "all" else [args.service]
 
-    if args.dry_run:
-        print(f"Would deploy to {args.env}:")
-        for s in services:
-            print(f"  {s}: tag={args.tag}, build={not args.skip_build}, "
-                  f"test={not args.skip_test}")
-        return 0
+    if IS_DRY_RUN:
+        print(f"[DRY-RUN] Starting deployment dry-run for services: {', '.join(services)} in {args.env}")
 
     all_successful = True
     for service in services:
@@ -448,6 +516,9 @@ def main():
             all_successful = False
             if args.service != "all":
                 break
+
+    if IS_DRY_RUN:
+        print(f"\n[DRY-RUN SUMMARY] Would have executed {DRY_RUN_ACTIONS} actions in total.")
 
     return 0 if all_successful else 1
 

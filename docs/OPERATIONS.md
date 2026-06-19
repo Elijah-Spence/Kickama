@@ -310,3 +310,46 @@ Audit logs are retained for 365 days and include:
 2. Update Kubernetes secret: `kubectl create secret tls tot-tls --cert=new.crt --key=new.key -n tent-production --dry-run=client -o yaml | kubectl apply -f -`
 3. Restart services: `kubectl rollout restart deployment -n tent-production`
 4. Verify new certificate: `openssl s_client -connect api.example.com:443 -servername api.example.com`
+
+## Deployment
+
+The legacy deployment script `tools/deploy.py` can be used to deploy and rollback services in environments where the GitOps pipeline is not available.
+
+### Usage
+
+```bash
+python3 tools/deploy.py --env <environment> --service <service_name> [options]
+```
+
+#### Options
+* `--env`, `-e`: Target environment (`development`, `staging`, `production`).
+* `--service`, `-s`: Service to deploy (`backend`, `frontend`, `market`, `frailbox`, or `all`).
+* `--tag`, `-t`: Custom deployment version/tag (defaults to timestamp).
+* `--rollback`: Perform rollback instead of deployment (requires `--version`).
+* `--version`: Version/tag to rollback to.
+* `--list`: List recent deployments.
+* `--dry-run`: Enable dry-run mode. Prints all commands, targets, file actions, and environment variables (with secrets redacted) that would be executed, and shows a summary count of actions at the end.
+* `--skip-build`: Skip build step.
+* `--skip-test`: Skip test step.
+* `--skip-health`: Skip health check.
+
+### Dry-Run Mode
+
+Dry-run mode is particularly useful for verifying deployment steps, viewing specific Kubernetes namespace/context details, and checking the exact docker commands before pushing or modifying resources.
+
+Example command:
+```bash
+python3 tools/deploy.py --env staging --service backend --dry-run
+```
+
+During a dry-run, the script logs each action prefixing with `[DRY-RUN]` and prints:
+1. **Command Execution**: Shows the shell/kubectl/docker/curl commands.
+2. **Target**: Shows the service, build directory, Kubernetes namespace, or health check URL.
+3. **File Writes**: Traces any updates to history files with their contents.
+4. **Environment Variables**: Lists current environment variables, automatically redacting sensitive values containing keys like `TOKEN`, `SECRET`, `KEY`, or `PASSWORD`.
+
+At the end of the run, a summary is printed showing the total number of actions bypassed:
+```text
+[DRY-RUN SUMMARY] Would have executed 11 actions in total.
+```
+
