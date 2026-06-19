@@ -22,8 +22,6 @@
  * but the next regeneration will overwrite these patches.
  */
 
-import { $httpLegacy, legacyToJson } from '../utils/legacyCompat';
-
 // Base URL for API requests. In production, this is set by the deployment
 // infrastructure via the VITE_API_BASE_URL environment variable.
 // In development, it defaults to the local server.
@@ -383,37 +381,6 @@ export async function patch<T>(path: string, data?: unknown, params?: QueryParam
 
 export async function del<T>(path: string, params?: QueryParams, config?: RequestConfig): Promise<ApiResponse<T>> {
   return request<T>('DELETE', path, undefined, params, config);
-}
-
-// ---------------------------------------------------------------------------
-// LEGACY API METHODS (DEPRECATED)
-// ---------------------------------------------------------------------------
-
-/**
- * @deprecated Use get() instead. This function uses the legacy $http service
- * which doesn't support the new interceptor system.
- */
-export async function legacyGet<T>(url: string, params?: Record<string, string>): Promise<T> {
-  const response = await $httpLegacy<T>({
-    method: 'GET',
-    url: `${API_BASE_URL}${url}`,
-    params,
-    timeout: DEFAULT_TIMEOUT,
-  });
-  return response.data;
-}
-
-/**
- * @deprecated Use post() instead.
- */
-export async function legacyPost<T>(url: string, data: unknown): Promise<T> {
-  const response = await $httpLegacy<T>({
-    method: 'POST',
-    url: `${API_BASE_URL}${url}`,
-    data,
-    timeout: DEFAULT_TIMEOUT,
-  });
-  return response.data;
 }
 
 // ---------------------------------------------------------------------------
